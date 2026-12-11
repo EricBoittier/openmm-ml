@@ -40,9 +40,6 @@ from openmmml.mlpotential import MLPotentialImpl, MLPotentialImplFactory
 
 from .metatomicpotential import _resolve_atom_types
 
-# Data origins of arrays returned by native and TorchScript plugins. Older
-# metatensor releases need an explicit wrapper to read them from Python.
-_EXTERNAL_ORIGINS = ("metatensor::SimpleDataArray", "metatensor_torch::TorchDataArray")
 _VALID_NC = (True, False, "forces")
 _INPUT_DEFAULTS = {"charge": (0.0, "e"), "spin_multiplicity": (1.0, "")}
 
@@ -121,17 +118,11 @@ class MetatomicCorePotentialImpl(MLPotentialImpl):
 
     def _load(self):
         try:
-            import metatensor
             import metatomic
         except ImportError as e:
             raise ImportError(
-                "Failed to import metatomic. Install it with 'pip install metatomic'."
+                "Failed to import metatomic. Install it with 'pip install metatomic-core'."
             ) from e
-        for origin in _EXTERNAL_ORIGINS:
-            try:
-                metatensor.register_external_data_wrapper(origin, metatensor.ExternalCpuArray)
-            except Exception:
-                pass  # already registered, or not needed on this metatensor
         for plugin in self.plugins:
             metatomic.load_plugin(os.fspath(plugin))
         if isinstance(self.model, metatomic.BaseModel):
@@ -222,9 +213,8 @@ class MetatomicCorePotentialImpl(MLPotentialImpl):
         system.addForce(force)
 
 
-def _system_input(name, args, dtype):
-    from metatensor import Labels, TensorBlock, TensorMap
-
+def _input_value(name, args):
+    """(name, value, unit) of a per-system input, from createSystem() arguments"""
     if name not in _INPUT_DEFAULTS:
         raise ValueError(
             f"this model requests extra input {name!r}, which is not implemented "
@@ -234,8 +224,14 @@ def _system_input(name, args, dtype):
     aliases = ("multiplicity", "spinMultiplicity", "spin_multiplicity") if name != "charge" else (name,)
     for alias in aliases:
         value = args.get(alias, value)
+    return name, float(value), unit
+
+
+def _system_input(name, value, unit, dtype):
+    from metatensor import Labels, TensorBlock, TensorMap
+
     block = TensorBlock(
-        np.array([[float(value)]], dtype=dtype),
+        np.array([[value]], dtype=dtype),
         Labels("system", np.zeros((1, 1), dtype=np.int32)),
         [],
         Labels.range(name, 1),
@@ -264,17 +260,20 @@ class _ComputeMetatomicCore:
                 cutoff=options.cutoff * to_nm, full_list=options.full_list, skin=skin
             )
             self.pair_lists.append((options, neighbors))
-        self.inputs = [
-            (q.name, _system_input(q.name, args, self.dtype))
-            for q in model.requested_inputs(requests)
-        ]
+        # the System takes ownership of custom data, so the inputs are rebuilt
+        # for every evaluation from these values
+        self.inputs = [_input_value(q.name, args) for q in model.requested_inputs(requests)]
 
     def _system(self, positions, cell):
         import metatomic
         from metatensor import Labels, TensorBlock
 
         system = metatomic.System(
-            "nm", self.types, positions.astype(self.dtype), cell.astype(self.dtype), self.pbc
+            self.types,
+            positions.astype(self.dtype),
+            cell.astype(self.dtype),
+            self.pbc,
+            length_unit="nm",
         )
         for options, neighbors in self.pair_lists:
             i, j, shifts, vectors = neighbors.compute(
@@ -290,8 +289,8 @@ class _ComputeMetatomicCore:
                 Labels.range("distance", 1),
             )
             system.add_pairs(options, pairs)
-        for name, tensor in self.inputs:
-            system.add_custom_data(name, tensor)
+        for name, value, unit in self.inputs:
+            system.add_custom_data(name, _system_input(name, value, unit, self.dtype))
         return system
 
     def __call__(self, state):
@@ -312,10 +311,10 @@ class _ComputeMetatomicCore:
             self.requests,
             check_consistency=self.check_consistency,
         )
-        block = outputs[0].block().to(device="cpu").to(arrays="numpy")
+        block = outputs[0].block().to(device="cpu", array_backend="numpy")
         energy = float(np.asarray(block.values).sum())
         if len(outputs) > 1:
-            nc = outputs[1].block().to(device="cpu").to(arrays="numpy")
+            nc = outputs[1].block().to(device="cpu", array_backend="numpy")
             values = np.asarray(nc.values).reshape(-1, 3)
             atoms = np.asarray(nc.samples.column("atom"))
             # non-conservative forces are not guaranteed to sum to zero

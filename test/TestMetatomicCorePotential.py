@@ -75,3 +75,30 @@ def test_mixed_system_subset():
     context.setPositions(positions)
     forces = context.getState(getForces=True).getForces(asNumpy=True)._value
     assert np.all(forces[4:] == 0) and np.abs(forces[:4]).max() > 0
+
+
+class ChargedLennardJones(LennardJonesModel):
+    """Lennard-Jones model that requests the total charge and records it at every call"""
+
+    seen = []
+
+    def requested_inputs(self, requested_outputs):
+        return [metatomic.Quantity(name="charge", unit="e", sample_kind="system")]
+
+    # NumpyModel wraps this method and drops the stream argument; the parent's
+    # wrapped execute_inner still takes it
+    def execute_inner(self, systems, selected_atoms, requested_outputs):
+        type(self).seen += [float(system.custom_data("charge").block().values[0, 0]) for system in systems]
+        return super().execute_inner(systems, selected_atoms, requested_outputs, None)
+
+
+def test_system_inputs_reach_every_step():
+    topology, positions = argon(n=2)
+    ChargedLennardJones.seen = []
+    potential = MLPotential("metatomic-core", model=ChargedLennardJones(**LJ))
+    system = potential.createSystem(topology, charge=-2)
+    integrator = mm.VerletIntegrator(0.001)
+    context = mm.Context(system, integrator, mm.Platform.getPlatformByName("Reference"))
+    context.setPositions(positions)
+    integrator.step(3)
+    assert len(ChargedLennardJones.seen) >= 3 and set(ChargedLennardJones.seen) == {-2.0}
